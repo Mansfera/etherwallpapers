@@ -49,8 +49,7 @@ struct MenuBarIcon: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(systemName: "play.rectangle.on.rectangle")
-            .accessibilityLabel("Ether Wallpapers")
+        Image(nsImage: MenuIcon.image(playing: model.playOnDesktop && model.activeItem != nil))
             .onAppear {
                 model.openLibraryWindow = { openWindow(id: "library") }
             }
