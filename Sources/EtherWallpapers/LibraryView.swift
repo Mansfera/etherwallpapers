@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 
 struct LibraryView: View {
     @Environment(AppModel.self) private var model
-    @State private var isChoosingFiles = false
-    @State private var isDropTargeted = false
+    @ViewState private var isChoosingFiles = false
+    @ViewState private var isDropTargeted = false
 
     var body: some View {
         @Bindable var model = model
@@ -112,9 +112,9 @@ struct LibraryView: View {
 private struct WallpaperCard: View {
     @Environment(AppModel.self) private var model
     let item: WallpaperItem
-    @State private var isHovering = false
-    @State private var isRenaming = false
-    @State private var newName = ""
+    @ViewState private var isHovering = false
+    @ViewState private var isRenaming = false
+    @ViewState private var newName = ""
 
     private var isActive: Bool { model.activeID == item.id }
 
@@ -254,7 +254,7 @@ private struct EmptyLibraryView: View {
                 .foregroundStyle(.secondary)
             Text("Drop videos here")
                 .font(.title2.weight(.semibold))
-            Text("Each video plays on your desktop right away. Ether Wallpapers also converts it for the lock screen, which takes about 10 minutes for a 4K video.")
+            Text("Each video plays on your desktop right away. Ether Wallpapers also converts it for the lock screen, which takes a few minutes for a 4K video.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 380)

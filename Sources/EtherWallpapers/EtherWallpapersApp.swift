@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct EtherWallpapersApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var model = AppModel.shared
+    @ViewState private var model = AppModel.shared
 
     var body: some Scene {
         Window("Ether Wallpapers", id: "library") {

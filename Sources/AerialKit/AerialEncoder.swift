@@ -4,23 +4,27 @@ import VideoToolbox
 /// Converts any video into a file macOS accepts in place of an Apple aerial.
 ///
 /// The wallpaper extension slows the aerial down to a still frame after unlock.
-/// That ramp needs what Apple's own files carry: HEVC Main 10 at 239.76 fps with
+/// That ramp needs what Apple's own files carry: HEVC Main 10 at 240 fps with
 /// temporal layers (the `tscl`/`tsas` sample groups and `sdtp`). ffmpeg can't write
 /// those layers, so this drives VideoToolbox directly and passes its samples
-/// through AVAssetWriter. The source is looped to `duration` and each output frame
-/// shows the latest source frame at that time, so any source frame rate works.
+/// through AVAssetWriter. Each output frame shows the latest source frame at that
+/// time, so any source frame rate works. The source is encoded once, and its samples
+/// are repeated a whole number of times to get close to `duration`.
 public enum AerialEncoder {
-    /// 239.76 fps, the rate of the 4KSDR240FPS aerials.
-    public static let frameDuration = CMTime(value: 1001, timescale: 240_000)
+    /// 240 fps for aerials in the user folder (checked on macOS 27), 239.76 fps for macOS 15's.
+    public static var frameDuration: CMTime {
+        CMTime(value: AerialStore.usesUserFolder ? 1000 : 1001, timescale: 240_000)
+    }
 
     public struct Options: Sendable {
-        /// Output length in seconds. Matches Apple's Los Angeles aerial by default.
+        /// Approximate output length in seconds: whole loops of the source, or its
+        /// beginning if it's longer. Matches Apple's own aerials by default.
         public var duration: Double
         public var bitrate: Int
         /// Frame rate of the lowest temporal layer.
         public var baseLayerFPS: Double
 
-        public init(duration: Double = 221.758333, bitrate: Int = 12_000_000, baseLayerFPS: Double = 15) {
+        public init(duration: Double = AerialStore.usesUserFolder ? 300 : 221.758333, bitrate: Int = 12_000_000, baseLayerFPS: Double = 15) {
             self.duration = duration
             self.bitrate = bitrate
             self.baseLayerFPS = baseLayerFPS
@@ -67,7 +71,10 @@ public enum AerialEncoder {
         let height = Int(info.size.height) & ~1
         let loopSeconds = max(info.range.duration.seconds, 1.0 / 60)
         let start = info.range.start
-        let totalFrames = Int((options.duration / frameDuration.seconds).rounded())
+        let frameDuration = Self.frameDuration
+        let loops = max(1, Int((options.duration / loopSeconds).rounded()))
+        let loopFrames = max(1, Int((min(loopSeconds, options.duration) / frameDuration.seconds).rounded()))
+        let loopDuration = CMTimeMultiply(frameDuration, multiplier: Int32(loopFrames))
 
         try? FileManager.default.removeItem(at: output)
 
@@ -100,15 +107,20 @@ public enum AerialEncoder {
         let sink = SampleSink()
         let writer = try AVAssetWriter(outputURL: output, fileType: .mov)
         var writerInput: AVAssetWriterInput?
+        /// The encoded loop, kept only when it's repeated.
+        var loopSamples: [CMSampleBuffer] = []
 
         func drain() throws {
             if let error = sink.error { throw EncodeError.encodeFrame(error) }
             for sample in sink.take() {
+                if loops > 1 { loopSamples.append(sample) }
                 if writerInput == nil {
                     let input = AVAssetWriterInput(
                         mediaType: .video, outputSettings: nil,
                         sourceFormatHint: CMSampleBufferGetFormatDescription(sample))
                     input.expectsMediaDataInRealTime = false
+                    // Otherwise the writer rounds frame times to 1/600 s.
+                    input.mediaTimeScale = frameDuration.timescale
                     writer.add(input)
                     guard writer.startWriting() else {
                         throw EncodeError.writer(writer.error?.localizedDescription ?? "unknown error")
@@ -116,10 +128,18 @@ public enum AerialEncoder {
                     writer.startSession(atSourceTime: .zero)
                     writerInput = input
                 }
-                while !writerInput!.isReadyForMoreMediaData { usleep(500) }
-                guard writerInput!.append(sample) else {
-                    throw EncodeError.writer(writer.error?.localizedDescription ?? "append failed")
-                }
+                try append(sample)
+            }
+        }
+
+        func append(_ sample: CMSampleBuffer) throws {
+            guard let writerInput else { return }
+            while !writerInput.isReadyForMoreMediaData {
+                guard writer.status == .writing else { break }
+                usleep(500)
+            }
+            guard writerInput.append(sample) else {
+                throw EncodeError.writer(writer.error?.localizedDescription ?? "append failed")
             }
         }
 
@@ -133,7 +153,6 @@ public enum AerialEncoder {
         var reader: AVAssetReader?
         var trackOutput: AVAssetReaderTrackOutput?
         func startReader() throws {
-            reader?.cancelReading()
             let r = try AVAssetReader(asset: asset)
             let o = AVAssetReaderTrackOutput(track: info.track, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
@@ -163,25 +182,14 @@ public enum AerialEncoder {
             try startReader()
             guard var current = try nextFrame() else { throw EncodeError.reader("no frames") }
             var upcoming = try nextFrame()
-            var loopOffset = 0.0
 
-            for n in 0..<totalFrames {
+            for n in 0..<loopFrames {
                 if isCancelled?() == true { throw EncodeError.cancelled }
                 let t = Double(n) * frameDuration.seconds
-                // Advance to the latest source frame at time t, looping the source.
-                while true {
-                    if let next = upcoming {
-                        guard next.time + loopOffset <= t else { break }
-                        current = next
-                        upcoming = try nextFrame()
-                    } else {
-                        guard t >= loopOffset + loopSeconds else { break }
-                        loopOffset += loopSeconds
-                        try startReader()
-                        guard let first = try nextFrame() else { throw EncodeError.reader("no frames") }
-                        current = first
-                        upcoming = try nextFrame()
-                    }
+                // Advance to the latest source frame at time t.
+                while let next = upcoming, next.time <= t {
+                    current = next
+                    upcoming = try nextFrame()
                 }
 
                 let pts = CMTimeMultiply(frameDuration, multiplier: Int32(n))
@@ -193,12 +201,22 @@ public enum AerialEncoder {
                 }
                 guard status == noErr else { throw EncodeError.encodeFrame(status) }
                 try drain()
-                if n % 240 == 0 { progress?(Double(n) / Double(totalFrames)) }
+                if n % 240 == 0 { progress?(Double(n) / Double(loopFrames)) }
             }
 
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             try drain()
             reader?.cancelReading()
+
+            // The loop starts on a keyframe and nothing in it refers outside it, so its
+            // samples can follow themselves as they are, only later.
+            for loop in 1..<loops {
+                let offset = CMTimeMultiply(loopDuration, multiplier: Int32(loop))
+                for sample in loopSamples {
+                    if isCancelled?() == true { throw EncodeError.cancelled }
+                    try append(try shifted(sample, by: offset))
+                }
+            }
         } catch {
             reader?.cancelReading()
             throw fail(error)
@@ -206,7 +224,7 @@ public enum AerialEncoder {
 
         guard let writerInput else { throw fail(EncodeError.writer("no frames were encoded")) }
         writerInput.markAsFinished()
-        writer.endSession(atSourceTime: CMTimeMultiply(frameDuration, multiplier: Int32(totalFrames)))
+        writer.endSession(atSourceTime: CMTimeMultiply(loopDuration, multiplier: Int32(loops)))
         let done = DispatchSemaphore(value: 0)
         writer.finishWriting { done.signal() }
         done.wait()
@@ -215,6 +233,22 @@ public enum AerialEncoder {
         }
         progress?(1)
     }
+}
+
+/// A copy of an encoded sample that plays `offset` later. It shares the data and keeps the
+/// attachments, which hold the temporal layer and frame dependencies.
+private func shifted(_ sample: CMSampleBuffer, by offset: CMTime) throws -> CMSampleBuffer {
+    var timing = CMSampleTimingInfo()
+    var status = CMSampleBufferGetSampleTimingInfo(sample, at: 0, timingInfoOut: &timing)
+    guard status == noErr else { throw AerialEncoder.EncodeError.encodeFrame(status) }
+    timing.presentationTimeStamp = timing.presentationTimeStamp + offset
+    if timing.decodeTimeStamp.isValid { timing.decodeTimeStamp = timing.decodeTimeStamp + offset }
+    var copy: CMSampleBuffer?
+    status = CMSampleBufferCreateCopyWithNewTiming(
+        allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1,
+        sampleTimingArray: &timing, sampleBufferOut: &copy)
+    guard status == noErr, let copy else { throw AerialEncoder.EncodeError.encodeFrame(status) }
+    return copy
 }
 
 private struct TrackInfo: @unchecked Sendable {

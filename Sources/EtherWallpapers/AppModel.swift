@@ -279,6 +279,9 @@ final class AppModel {
             try AerialStore.install(aerialURL(for: item), into: slot)
             installed[slot.id] = item.id
             save()
+            if AerialStore.usesUserFolder, AerialStore.currentDesktopAerialID() != slot.id {
+                try AerialStore.select(slot, backup: Self.backupFolder.appending(path: "Index.plist"))
+            }
             if AerialStore.currentDesktopAerialID() == slot.id {
                 banner = nil
             } else {
